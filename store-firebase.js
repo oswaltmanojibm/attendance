@@ -27,6 +27,47 @@ function settle(p, ms = 4000) {
   return Promise.race([p.then(() => "saved"), new Promise((r) => setTimeout(() => r("queued"), ms))]);
 }
 
+// ── Privacy: marks are stored under a code per student, not the register number ──
+// code = first 20 hex chars of SHA-256(secret + ":" + regNo). The secret lives in private/key,
+// which only staff can read; each student's own code is copied into their studentLogins record.
+// So a student who inspects the data sees classmates' marks only as anonymous codes.
+let ROLE = null, MY = null, SECRET = null;
+const rosterCache = {}; // sectionId -> { code: reg }
+async function sha(text) {
+  const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+async function getSecret(createIfMissing = false) {
+  if (SECRET) return SECRET;
+  const ref = doc(db, "private", "key");
+  const s = await getDoc(ref);
+  if (s.exists()) return (SECRET = s.data().secret);
+  if (!createIfMissing) throw new Error("Privacy key missing. The admin needs to run Import students once.");
+  const rnd = crypto.getRandomValues(new Uint8Array(24));
+  SECRET = [...rnd].map((x) => x.toString(16).padStart(2, "0")).join("");
+  await setDoc(ref, { secret: SECRET });
+  return SECRET;
+}
+const codeFor = async (reg) => (await sha(`${await getSecret()}:${reg}`)).slice(0, 20);
+async function codeMap(sectionId) {
+  if (rosterCache[sectionId]) return rosterCache[sectionId];
+  const r = await getDoc(doc(db, "rosters", sectionId));
+  const m = {};
+  for (const st of (r.exists() ? r.data().students || [] : [])) m[await codeFor(st.reg)] = st.reg;
+  return (rosterCache[sectionId] = m);
+}
+// stored records {code|reg: 'P'|'A'} -> {reg: 'P'|'A'} for what this user may see
+async function decode(sectionId, records = {}) {
+  const out = {};
+  if (ROLE === "student") {
+    for (const [k, v] of Object.entries(records)) if (k === MY?.code || k === MY?.reg) out[MY.reg] = v;
+    return out;
+  }
+  const m = await codeMap(sectionId);
+  for (const [k, v] of Object.entries(records)) out[m[k] || k] = v; // old reg-keyed records pass through
+  return out;
+}
+
 export const store = {
   demo: false,
 
@@ -48,7 +89,7 @@ export const store = {
     const u = auth.currentUser;
     return { email: lc(u.email), verified: u.emailVerified, name: u.displayName || "" };
   },
-  async signOut() { await signOut(auth); },
+  async signOut() { ROLE = MY = SECRET = null; for (const k in rosterCache) delete rosterCache[k]; await signOut(auth); },
 
   // Work out who this is: admin, teacher or student.
   async getProfile(email) {
@@ -56,10 +97,12 @@ export const store = {
     const isListedAdmin = ADMIN_EMAILS.map(lc).includes(email);
     let staff = null, student = null;
     try { const s = await getDoc(doc(db, "staff", email)); if (s.exists()) staff = s.data(); } catch (e) {}
+    if (isListedAdmin || staff?.role === "admin") ROLE = "admin";
+    else if (staff) ROLE = "teacher";
     if (isListedAdmin || staff?.role === "admin") return { role: "admin", name: staff?.name || "", allSections: true, sections: [] };
     if (staff) return { role: "teacher", name: staff.name || "", allSections: !!staff.allSections, sections: staff.sections || [] };
     try { const s = await getDoc(doc(db, "studentLogins", email)); if (s.exists()) student = s.data(); } catch (e) {}
-    if (student) return { role: "student", name: student.name, reg: student.reg, sectionId: student.sectionId };
+    if (student) { ROLE = "student"; MY = student; return { role: "student", name: student.name, reg: student.reg, sectionId: student.sectionId }; }
     return { role: null };
   },
 
@@ -86,7 +129,7 @@ export const store = {
     const s = await getDoc(doc(db, "attendance", sectionId));
     const sessions = s.exists() ? s.data().sessions || {} : {};
     const out = {};
-    for (const [sid, v] of Object.entries(sessions)) out[sid] = { sessionId: sid, ...v };
+    for (const [sid, v] of Object.entries(sessions)) out[sid] = { sessionId: sid, ...v, records: await decode(sectionId, v.records) };
     return out;
   },
   // { sectionId: { sessionId: {...} } } — reports
@@ -95,7 +138,9 @@ export const store = {
     await Promise.all(sectionIds.map(async (id) => { out[id] = await store.getSectionAttendance(id); }));
     return out;
   },
-  async saveAttendance(sectionId, session, records, by) {
+  async saveAttendance(sectionId, session, plain, by) {
+    const records = {};
+    for (const [reg, v] of Object.entries(plain)) records[await codeFor(reg)] = v;
     const p = updateDoc(doc(db, "attendance", sectionId), new FieldPath("sessions", session.id),
       { date: session.date, records, markedBy: lc(by), markedAt: serverTimestamp() });
     return settle(p);
@@ -113,6 +158,7 @@ export const store = {
 
   // Load seed.json (built from the college Excel files) into Firestore.
   async importSeed(seed, progress = () => {}) {
+    await getSecret(true);
     const ops = [];
     ops.push(["config/app", { threshold: seed.threshold || 90, subjects: seed.subjects || {}, batches: seed.batches || [] }]);
     for (const s of seed.sections) {
@@ -121,7 +167,7 @@ export const store = {
       ops.push([`rosters/${s.id}`, { sectionId: s.id, students }]);
       ops.push([`attendance/${s.id}`, { sectionId: s.id }, true]); // merge: keeps attendance already marked
       for (const st of students) {
-        if (st.email) ops.push([`studentLogins/${lc(st.email)}`, { reg: st.reg, name: st.name, sectionId: s.id }]);
+        if (st.email) ops.push([`studentLogins/${lc(st.email)}`, { reg: st.reg, name: st.name, sectionId: s.id, code: await codeFor(st.reg) }]);
       }
     }
     for (let i = 0; i < ops.length; i += 400) {
