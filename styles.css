@@ -115,6 +115,8 @@ input.in:focus, select.in:focus { outline: 2px solid var(--brand-2); outline-off
 .pa.P { background: var(--ok-bg); color: var(--ok); }
 .pa.A { background: var(--bad); color: #fff; }
 .mrow.isA { background: #fff7f6; }
+.pa.OD { background: #e3ecfa; color: #1d4f91; font-size: .9rem; }
+.mrow.isOD { background: #f5f8fd; }
 .savebar {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
   background: var(--card); border-top: 1px solid var(--line);
@@ -154,6 +156,7 @@ tr.click:hover td { background: #f8fafc; }
 .mark-chip { width: 34px; text-align: center; border-radius: 8px; font-weight: 800; padding: 4px 0; font-size: .85rem; }
 .mark-chip.P { background: var(--ok-bg); color: var(--ok); }
 .mark-chip.A { background: var(--bad-bg); color: var(--bad); }
+.mark-chip.OD { background: #e3ecfa; color: #1d4f91; font-size: .75rem; }
 .mark-chip.N { background: #eef0f2; color: var(--muted); }
 
 /* staff */

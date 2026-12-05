@@ -25,3 +25,8 @@ export const INSTITUTION = "Alliance School of Advanced Computing";
 
 // Show a "Continue with Google" button (works if the email is a Google account).
 export const SHOW_GOOGLE_SIGNIN = true;
+
+// OD (On Duty: internship, competition, college event).
+// true  = OD counts as attended toward the 90%.
+// false = OD sessions are left out of the percentage entirely (neither present nor absent).
+export const OD_COUNTS_AS_PRESENT = true;

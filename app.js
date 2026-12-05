@@ -21,6 +21,9 @@ function fmtDate(iso, long) {
 const todayISO = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 const pctTxt = (p) => (p == null ? "—" : `${p.toFixed(1)}%`);
 const threshold = () => Number(S.config?.threshold ?? 90);
+// OD (On Duty: internship, competition, college event). Counted as attended unless set false in firebase-config.js
+const OD_COUNTS = CFG.OD_COUNTS_AS_PRESENT !== false;
+const NEXT_MARK = { P: "A", A: "OD", OD: "P" };
 const subjName = (c) => (c ? (S.config?.subjects?.[c] || c) : "");
 const sessLabel = (s) => `${fmtDate(s.date)} · ${s.time}${s.subject ? " · " + subjName(s.subject) : ""}`;
 const batchOf = (id) => S.config?.batches?.find((b) => b.id === id);
@@ -93,14 +96,16 @@ function computeSection(section, roster, att) {
   const sessions = section.sessions || [];
   const marked = sessions.filter((s) => att[s.id]);
   const rows = roster.map((st, i) => {
-    let present = 0, m = 0;
+    let present = 0, m = 0, p = 0, od = 0;
     const per = sessions.map((s) => {
       const v = att[s.id]?.records?.[st.reg];
-      if (v === "P") { present++; m++; } else if (v === "A") m++;
+      if (v === "P") { p++; present++; m++; }
+      else if (v === "A") m++;
+      else if (v === "OD") { od++; if (OD_COUNTS) { present++; m++; } }
       return v || "";
     });
     const pct = m ? (present / m) * 100 : null;
-    return { ...st, no: i + 1, present, marked: m, pct, per, status: pct == null ? "Not marked" : pct >= threshold() ? "Eligible" : `Below ${threshold()}%` };
+    return { ...st, no: i + 1, present, p, od, marked: m, pct, per, status: pct == null ? "Not marked" : pct >= threshold() ? "Eligible" : `Below ${threshold()}%` };
   });
   const withPct = rows.filter((r) => r.pct != null);
   return {
@@ -282,10 +287,11 @@ views.section = async ({ id }) => {
       <div class="day"><h4>${fmtDate(d, true)}${d === today ? " · Today" : ""}</h4>
         <div class="sessions">${list.map((s) => {
           const a = att[s.id]; let p = 0, n = 0;
-          if (a) Object.values(a.records || {}).forEach((v) => { n++; if (v === "P") p++; });
+          let od = 0;
+          if (a) Object.values(a.records || {}).forEach((v) => { n++; if (v === "P") p++; if (v === "OD") od++; });
           return `<button class="sess ${a ? "done" : ""}" data-s="${s.id}">
             <div class="tm">${esc(s.time)}</div><div class="sj">${esc(subjName(s.subject)) || "&nbsp;"}</div>
-            <div class="st ${a ? "" : "todo"}">${a ? `✓ ${p}/${n} present` : "Not marked"}</div></button>`;
+            <div class="st ${a ? "" : "todo"}">${a ? `✓ ${p}/${n} present${od ? ` · ${od} OD` : ""}` : "Not marked"}</div></button>`;
         }).join("")}</div></div>`).join("")}`;
   $app.innerHTML = shell({ title: sec.name, backBtn: true, body });
   wireShell();
@@ -332,30 +338,32 @@ views.mark = async ({ id, s }) => {
         <span class="spacer"></span>
         <button class="btn small" id="allP">All present</button>
         <button class="btn small" id="allA">All absent</button>
+      </div>
+      <p class="note noprint" style="margin:10px 0 0">Tap a student to change: <b>P</b> → <b>A</b> → <b>OD</b> (on duty: internship, competition, event) → back to P.</p><div>
       </div></div>
     <div class="mark-list" id="list">${roster.map((st, i) => `
       <div class="mrow" data-r="${esc(st.reg)}">
         <div class="no">${i + 1}</div>
         <div class="n"><div class="nm">${esc(st.name)}</div><div class="rg">${esc(st.reg)}</div></div>
-        <button class="pa" aria-label="Toggle present or absent">P</button>
+        <button class="pa" aria-label="Change mark: present, absent or on duty">P</button>
       </div>`).join("")}</div>
-    <div class="savebar"><div class="cnt">Present <b id="cp"></b> · Absent <b id="ca"></b> <span class="dirty" id="dt"></span></div>
+    <div class="savebar"><div class="cnt">Present <b id="cp"></b> · Absent <b id="ca"></b> · OD <b id="co"></b> <span class="dirty" id="dt"></span></div>
       <button class="btn primary" id="save">Save</button></div>`;
   $app.innerHTML = shell({ title: `${sec.name} · ${fmtDate(sess.date)} ${sess.time}`, backBtn: true, body });
   wireShell();
   const paint = () => {
-    let p = 0, a = 0;
+    let p = 0, a = 0, o = 0;
     $app.querySelectorAll(".mrow").forEach((row) => {
       const v = rec[row.dataset.r]; const b = row.querySelector(".pa");
-      b.textContent = v; b.className = "pa " + v; row.classList.toggle("isA", v === "A");
-      v === "P" ? p++ : a++;
+      b.textContent = v; b.className = "pa " + v; row.classList.toggle("isA", v === "A"); row.classList.toggle("isOD", v === "OD");
+      if (v === "P") p++; else if (v === "A") a++; else o++;
     });
-    $app.querySelector("#cp").textContent = p; $app.querySelector("#ca").textContent = a;
+    $app.querySelector("#cp").textContent = p; $app.querySelector("#ca").textContent = a; $app.querySelector("#co").textContent = o;
     $app.querySelector("#dt").textContent = S.dirty ? "· not saved" : "";
   };
   $app.querySelector("#list").onclick = (e) => {
     const row = e.target.closest(".mrow"); if (!row) return;
-    rec[row.dataset.r] = rec[row.dataset.r] === "P" ? "A" : "P"; S.dirty = true; paint();
+    rec[row.dataset.r] = NEXT_MARK[rec[row.dataset.r]] || "P"; S.dirty = true; paint();
   };
   $app.querySelector("#allP").onclick = () => { Object.keys(rec).forEach((k) => (rec[k] = "P")); S.dirty = true; paint(); };
   $app.querySelector("#allA").onclick = () => { Object.keys(rec).forEach((k) => (rec[k] = "A")); S.dirty = true; paint(); };
@@ -439,8 +447,8 @@ views.sectionReport = async ({ id, f }) => {
     });
     $app.querySelector("#tb").innerHTML = list.map((r) => `<tr class="click" data-reg="${esc(r.reg)}">
       <td class="num">${r.no}</td><td>${esc(r.reg)}</td><td><b>${esc(r.name)}</b></td>
-      <td class="num">${r.present}</td><td class="num">${r.marked}</td><td class="num">${pctTxt(r.pct)}</td><td>${bar(r.pct)}</td><td>${statusPill(r)}</td>
-      <td class="hide-sm">${esc(r.email || "")}</td><td class="hide-sm">${esc(r.phone || "")}</td></tr>`).join("") || `<tr><td colspan="10" class="note">No students match.</td></tr>`;
+      <td class="num">${r.p}</td><td class="num">${r.od || ""}</td><td class="num">${r.marked}</td><td class="num">${pctTxt(r.pct)}</td><td>${bar(r.pct)}</td><td>${statusPill(r)}</td>
+      <td class="hide-sm">${esc(r.email || "")}</td><td class="hide-sm">${esc(r.phone || "")}</td></tr>`).join("") || `<tr><td colspan="11" class="note">No students match.</td></tr>`;
     $app.querySelectorAll("#tb [data-reg]").forEach((tr) => tr.onclick = () => studentDialog(sec, rows.find((r) => r.reg === tr.dataset.reg)));
     $app.querySelectorAll("[data-f]").forEach((b) => b.classList.toggle("primary", b.dataset.f === filter));
   };
@@ -462,7 +470,7 @@ views.sectionReport = async ({ id, f }) => {
     </div>
     <div class="tablewrap"><table><thead><tr>
       <th class="num" data-k="no">#</th><th data-k="reg">Register No.</th><th data-k="name">Name</th>
-      <th class="num" data-k="present">Present</th><th class="num" data-k="marked">Marked</th><th class="num" data-k="pct">%</th><th></th><th data-k="pct">Status</th>
+      <th class="num" data-k="p">Present</th><th class="num" data-k="od">OD</th><th class="num" data-k="marked">Marked</th><th class="num" data-k="pct">%</th><th></th><th data-k="pct">Status</th>
       <th class="hide-sm" data-k="email">Email</th><th class="hide-sm">Phone</th></tr></thead><tbody id="tb"></tbody></table></div>
     <p class="note">Tap a student to see every session.</p>`;
   $app.innerHTML = shell({ title: `${sec.name} report`, backBtn: true, body });
@@ -480,7 +488,7 @@ views.sectionReport = async ({ id, f }) => {
 
 function studentDialog(sec, r) {
   modal(`<h3>${esc(r.name)}</h3><p class="sub">${esc(r.reg)} · ${esc(sec.name)}${r.email ? " · " + esc(r.email) : ""}${r.phone ? " · " + esc(r.phone) : ""}</p>
-    <p><b>${pctTxt(r.pct)}</b> — present ${r.present} of ${r.marked} marked sessions ${statusPill(r)}</p>
+    <p><b>${pctTxt(r.pct)}</b> — present ${r.p}${r.od ? ` + ${r.od} OD` : ""} of ${r.marked} marked sessions ${statusPill(r)}</p>
     <div class="slist">${sec.sessions.map((s, i) => `<div class="sitem"><div class="d">${esc(fmtDate(s.date))} · ${esc(s.time)} <small>${esc(subjName(s.subject))}</small></div>
       <div class="mark-chip ${r.per[i] || "N"}">${r.per[i] || "—"}</div></div>`).join("")}</div>
     <div class="row end" style="margin-top:12px"><button class="btn" data-close>Close</button></div>`);
@@ -497,16 +505,16 @@ views.defaulters = async ({ b }) => {
   const body = `
     <div class="card"><h2>Below ${threshold()}% · ${esc(batchOf(b)?.label || "")}</h2><p class="sub">${all.length} students across ${list.length} sections, lowest first.</p>
       <div class="row noprint"><span class="spacer"></span><button class="btn small" id="xl">Download Excel</button><button class="btn small" id="pr">Print / PDF</button></div></div>
-    <div class="tablewrap"><table><thead><tr><th>Section</th><th>Register No.</th><th>Name</th><th class="num">Present</th><th class="num">Marked</th><th class="num">%</th><th class="hide-sm">Email</th><th class="hide-sm">Phone</th></tr></thead>
-    <tbody>${all.map((r) => `<tr><td>${esc(r.section)}</td><td>${esc(r.reg)}</td><td><b>${esc(r.name)}</b></td><td class="num">${r.present}</td><td class="num">${r.marked}</td>
-      <td class="num" style="color:var(--bad);font-weight:650">${pctTxt(r.pct)}</td><td class="hide-sm">${esc(r.email || "")}</td><td class="hide-sm">${esc(r.phone || "")}</td></tr>`).join("") || `<tr><td colspan="8" class="note">Nobody is below ${threshold()}%.</td></tr>`}</tbody></table></div>`;
+    <div class="tablewrap"><table><thead><tr><th>Section</th><th>Register No.</th><th>Name</th><th class="num">Present</th><th class="num">OD</th><th class="num">Marked</th><th class="num">%</th><th class="hide-sm">Email</th><th class="hide-sm">Phone</th></tr></thead>
+    <tbody>${all.map((r) => `<tr><td>${esc(r.section)}</td><td>${esc(r.reg)}</td><td><b>${esc(r.name)}</b></td><td class="num">${r.p}</td><td class="num">${r.od || ""}</td><td class="num">${r.marked}</td>
+      <td class="num" style="color:var(--bad);font-weight:650">${pctTxt(r.pct)}</td><td class="hide-sm">${esc(r.email || "")}</td><td class="hide-sm">${esc(r.phone || "")}</td></tr>`).join("") || `<tr><td colspan="9" class="note">Nobody is below ${threshold()}%.</td></tr>`}</tbody></table></div>`;
   $app.innerHTML = shell({ title: "Below threshold", backBtn: true, body });
   wireShell();
   $app.querySelector("#pr").onclick = () => window.print();
   $app.querySelector("#xl").onclick = () => withXLSX((X) => {
-    const aoa = [["Section", "Register No.", "Student Name", "Present", "Marked", "Attendance %", "University Email", "Phone"],
-      ...all.map((r) => [r.section, r.reg, r.name, r.present, r.marked, Number(r.pct.toFixed(1)), r.email, r.phone])];
-    const wb = X.utils.book_new(); X.utils.book_append_sheet(wb, sheet(X, aoa, [18, 18, 34, 9, 9, 12, 38, 14]), "Below threshold");
+    const aoa = [["Section", "Register No.", "Student Name", "Present", "OD", "Marked", "Attendance %", "University Email", "Phone"],
+      ...all.map((r) => [r.section, r.reg, r.name, r.p, r.od, r.marked, Number(r.pct.toFixed(1)), r.email, r.phone])];
+    const wb = X.utils.book_new(); X.utils.book_append_sheet(wb, sheet(X, aoa, [18, 18, 34, 9, 6, 9, 12, 38, 14]), "Below threshold");
     X.writeFile(wb, `Below ${threshold()} percent - ${batchOf(b)?.label || b}.xlsx`.replace(/[\\/:*?"<>|·]/g, "-"));
   });
 };
@@ -600,7 +608,7 @@ views.student = async () => {
   const { rows } = computeSection(sec, [{ reg: p.reg, name: p.name }], att);
   const r = rows[0];
   const bySub = {};
-  sec.sessions.forEach((s, i) => { if (!s.subject || !r.per[i]) return; const o = (bySub[s.subject] ||= { p: 0, m: 0 }); o.m++; if (r.per[i] === "P") o.p++; });
+  sec.sessions.forEach((s, i) => { if (!s.subject || !r.per[i]) return; const o = (bySub[s.subject] ||= { p: 0, m: 0 }); if (r.per[i] === "OD" && !OD_COUNTS) return; o.m++; if (r.per[i] === "P" || r.per[i] === "OD") o.p++; });
   const need = r.pct != null && r.pct < threshold()
     ? Math.max(0, Math.ceil((threshold() * r.marked - 100 * r.present) / (100 - threshold()))) : 0;
   const remaining = sec.sessions.length - r.marked;
@@ -608,7 +616,7 @@ views.student = async () => {
   const body = `
     <div class="card" style="text-align:center">
       <h2>${esc(p.name)}</h2><p class="sub">${esc(p.reg)} · ${esc(sec.name)} · ${esc(batchOf(sec.batchId)?.label || "")}</p>
-      <div class="ring" style="--p:${r.pct ?? 0};--c:${color}"><div><b>${r.pct == null ? "—" : (Math.floor(r.pct * 10) / 10) + "%"}</b><span>${r.present} of ${r.marked} sessions</span></div></div>
+      <div class="ring" style="--p:${r.pct ?? 0};--c:${color}"><div><b>${r.pct == null ? "—" : (Math.floor(r.pct * 10) / 10) + "%"}</b><span>${r.present} of ${r.marked} sessions${r.od ? `<br>incl. ${r.od} OD` : ""}</span></div></div>
       ${statusPill(r)}
       ${need ? `<p class="note" style="margin-top:10px">You need to attend the next <b>${need}</b> session${need > 1 ? "s" : ""} in a row to reach ${threshold()}%${need > remaining ? ` — only ${remaining} left, so talk to your class in-charge (${esc(sec.incharge || "")})` : ""}.</p>` : ""}
     </div>
@@ -617,7 +625,7 @@ views.student = async () => {
     <div class="card"><h3>Every session</h3><div class="slist">${sec.sessions.map((s, i) => `
       <div class="sitem"><div class="d">${esc(fmtDate(s.date))} · ${esc(s.time)} <small>${esc(subjName(s.subject))}</small></div>
       <div class="mark-chip ${r.per[i] || "N"}">${r.per[i] || "—"}</div></div>`).join("")}</div>
-      <p class="note">P = present, A = absent, — = not marked yet. Something wrong? Contact ${esc(sec.incharge || "your class in-charge")}.</p></div>`;
+      <p class="note">P = present, A = absent, OD = on duty (${OD_COUNTS ? "counts as attended" : "not counted either way"}), — = not marked yet. Something wrong? Contact ${esc(sec.incharge || "your class in-charge")}.</p></div>`;
   $app.querySelector("main").innerHTML = body;
 };
 
@@ -634,8 +642,8 @@ function withXLSX(fn) {
 }
 function sheet(X, aoa, widths) { const ws = X.utils.aoa_to_sheet(aoa); if (widths) ws["!cols"] = widths.map((w) => ({ wch: w })); return ws; }
 function sectionAOA(sec, rows) {
-  const head = ["S.No", "Register No.", "Student Name", "Class", ...sec.sessions.map((s) => `${fmtDate(s.date)} ${s.time}${s.subject ? " " + s.subject : ""}`), "Present", "Marked", "Attendance %", "Status", "University Email", "Phone"];
-  return [head, ...rows.map((r) => [r.no, r.reg, r.name, r.cls || "", ...r.per, r.present, r.marked, r.pct == null ? "" : Number(r.pct.toFixed(1)), r.status, r.email || "", r.phone || ""])];
+  const head = ["S.No", "Register No.", "Student Name", "Class", ...sec.sessions.map((s) => `${fmtDate(s.date)} ${s.time}${s.subject ? " " + s.subject : ""}`), "Present", "OD", "Marked", "Attendance %", "Status", "University Email", "Phone"];
+  return [head, ...rows.map((r) => [r.no, r.reg, r.name, r.cls || "", ...r.per, r.p, r.od, r.marked, r.pct == null ? "" : Number(r.pct.toFixed(1)), r.status, r.email || "", r.phone || ""])];
 }
 const safeSheetName = (n, used) => { let b = n.replace(/[\\/?*[\]:]/g, " ").slice(0, 31), x = b, i = 2; while (used.has(x)) x = b.slice(0, 28) + " " + i++; used.add(x); return x; };
 function exportSectionsExcel(name, items, summaryAOA) {
@@ -645,7 +653,7 @@ function exportSectionsExcel(name, items, summaryAOA) {
     items.forEach(({ sec, rows }) => {
       const aoa = sectionAOA(sec, rows);
       aoa.unshift([`${sec.name} · ${batchOf(sec.batchId)?.label || ""} · ${sec.room || ""} · In-charge: ${sec.incharge || ""}`], []);
-      X.utils.book_append_sheet(wb, sheet(X, aoa, [5, 18, 34, 18, ...sec.sessions.map(() => 7), 8, 8, 12, 14, 38, 14]), safeSheetName(sec.name, used));
+      X.utils.book_append_sheet(wb, sheet(X, aoa, [5, 18, 34, 18, ...sec.sessions.map(() => 7), 8, 6, 8, 12, 14, 38, 14]), safeSheetName(sec.name, used));
     });
     X.writeFile(wb, `${name}.xlsx`.replace(/[\\/:*?"<>|·]/g, "-"));
   });
